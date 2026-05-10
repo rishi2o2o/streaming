@@ -587,3 +587,593 @@ Each segment:
 **Status:** ✅ Chapter 2 Complete
 
 *The bridge is crossed. Now we build true streaming.* 🔥
+
+---
+
+## Chapter 3: Chunking & Segmentation (Client-Driven Streaming)
+
+### Overview
+
+This chapter fundamentally changes the server model from push-based to pull-based delivery. Instead of the server pushing an entire video file, the client requests independent segments on-demand. This architectural shift is the foundation of all modern streaming protocols (HLS, DASH, YouTube, Netflix).
+
+**Goal:** Build client-driven segment delivery and understand why this model enables adaptive streaming.
+
+---
+
+### The Paradigm Shift
+
+#### Old Model (Push-Based)
+```
+Server: "Here is the entire video, good luck"
+Server →→→→→→→→→ Client
+(bytes keep coming whether client is ready or not)
+```
+
+#### New Model (Pull-Based)
+```
+Client: "Give me segment 0"
+Server: "Here"
+Client: "Give me segment 1"
+Server: "Here"
+...
+```
+
+**Key Consequence:**
+> The receive buffer can NEVER overflow—because the client controls demand.
+
+---
+
+### Core Concepts Learned
+
+#### 1. **What is a Segment?**
+
+**Definition:**
+> A segment is a small, independently playable piece of video, usually 2-6 seconds long
+
+**Why This Duration?**
+- **Small enough** to buffer quickly
+- **Large enough** to amortize overhead
+- **Perfect size** for adaptive quality switching
+
+**Critical Properties:**
+- Each segment has its own `moov` atom (metadata)
+- Independently decodable and playable
+- No dependency on previous segments
+- Can be requested individually
+
+**Creating Segments:**
+```bash
+mkdir segments
+ffmpeg -i video.mp4 \
+  -c copy \
+  -map 0 \
+  -f segment \
+  -segment_time 4 \
+  segments/segment_%03d.mp4
+```
+
+Result:
+```
+segment_000.mp4  (4 seconds, independently playable)
+segment_001.mp4  (4 seconds, independently playable)
+segment_002.mp4  (4 seconds, independently playable)
+...
+```
+
+---
+
+#### 2. **The Request-Response Protocol**
+
+**Simple Text-Based Protocol:**
+
+Client Request:
+```
+GET segment_000.mp4\n
+```
+
+Server Response:
+```
+<raw bytes of segment>
+<close connection>
+```
+
+**Protocol Rules:**
+- No HTTP (yet)
+- No headers
+- One request = one segment = one connection
+- Connection closes after segment delivery
+
+**Why Close After Each Segment?**
+- Bounds resource usage
+- Makes each transfer a self-contained transaction
+- Provides clear lifecycle
+- Enables natural backpressure
+- Easy retries on failure
+- Stateless server design
+
+---
+
+#### 3. **Server Architecture: Stateless and Long-Running**
+
+**Server Behavior:**
+```python
+while True:  # Long-running service
+    accept()
+    receive request
+    send segment
+    close connection
+```
+
+**Key Characteristics:**
+
+**Stateless:**
+- No session tracking
+- No client state
+- Each request is independent
+- Easy to scale horizontally
+
+**Long-Running:**
+- Server never exits (by design)
+- Serves many independent requests
+- Clients are ephemeral, servers are immortal
+- Exactly how real streaming servers work
+
+**Server Implementation Pattern:**
+```python
+while True:
+    conn, addr = server_socket.accept()
+    
+    with conn:
+        request = conn.recv(1024).decode().strip()
+        _, segment_name = request.split()
+        segment_path = os.path.join(SEGMENT_DIR, segment_name)
+        
+        if os.path.exists(segment_path):
+            with open(segment_path, "rb") as f:
+                while True:
+                    data = f.read(BUFFER_SIZE)
+                    if not data:
+                        break
+                    conn.sendall(data)
+```
+
+---
+
+#### 4. **Client Architecture: The Scheduler**
+
+**Client is in Control:**
+
+The client decides:
+- **When** to fetch next segment
+- **What quality** to fetch
+- **When** to play
+- **When** to buffer
+- **When** to seek
+
+**Client Implementation Pattern:**
+```python
+for segment in SEGMENTS:
+    # New connection per segment
+    with socket.socket() as s:
+        s.connect((SERVER_HOST, SERVER_PORT))
+        s.sendall(f"GET {segment}\n".encode())
+        
+        # Receive segment
+        with open(output_path, "wb") as f:
+            while True:
+                data = s.recv(BUFFER_SIZE)
+                if not data:
+                    break
+                f.write(data)
+    
+    # Simulate playback time
+    time.sleep(4)  # Client controls pacing
+```
+
+---
+
+#### 5. **Why Receive Buffer Overflow is Now Impossible**
+
+**The Deep Reason:**
+> **The client controls demand. The server never pushes data unless explicitly requested.**
+
+**Contributing Factors:**
+- Each segment fits comfortably in buffers
+- Each connection resets buffers
+- No unsolicited data ever flows
+
+**The Real Invariant:**
+> **No data flows without explicit client request**
+
+This is the fundamental difference from push-based delivery.
+
+---
+
+#### 6. **Natural Backpressure**
+
+**How It Works:**
+
+1. Client requests segment
+2. Client receives and processes segment
+3. Client decides when ready for next segment
+4. Client requests next segment
+5. Repeat
+
+**Benefits:**
+- Client never overwhelmed
+- Network congestion naturally handled
+- Processing time naturally accommodated
+- No artificial rate limiting needed
+
+**Contrast with Push Model:**
+- Push: Server sends regardless of client readiness
+- Pull: Client requests only when ready
+
+---
+
+### The Missing Piece: The Manifest
+
+**Current Limitation:**
+
+Client currently hardcodes segment list:
+```python
+SEGMENTS = [
+    "segment_000.mp4",
+    "segment_001.mp4",
+    "segment_002.mp4",
+]
+```
+
+**Real Systems:**
+
+Clients don't know segments ahead of time. Instead, they fetch a **manifest (playlist)** that describes:
+- What segments exist
+- Segment ordering
+- Segment duration
+- Available qualities/bitrates
+- Codec information
+
+**This is the heart of:**
+- HLS (`.m3u8` files)
+- DASH (`.mpd` files)
+
+---
+
+### Adaptive Bitrate Streaming (ABR) Preview
+
+#### The Problem
+
+Network conditions change dynamically:
+- Bandwidth fluctuates
+- Congestion varies
+- User moves between WiFi/cellular
+
+#### The Question
+
+> If the network suddenly becomes slow, what should the client change?
+
+**Options:**
+1. ❌ Segment duration (fixed at encoding time)
+2. ❌ Segment size (consequence of bitrate × duration)
+3. ✅ **Video quality (bitrate)**
+
+#### The Solution
+
+**Multiple Quality Encodings:**
+
+```bash
+# 360p (low quality, small size)
+ffmpeg -i video.mp4 -c:v libx264 -b:v 800k -vf scale=640:360 \
+  -f segment -segment_time 4 segments_360p/seg_%03d.mp4
+
+# 720p (high quality, large size)
+ffmpeg -i video.mp4 -c:v libx264 -b:v 2500k -vf scale=1280:720 \
+  -f segment -segment_time 4 segments_720p/seg_%03d.mp4
+```
+
+**Result:**
+- Same segment timeline
+- Same segment numbers
+- Different bitrates
+- Different file sizes
+- Client can switch seamlessly
+
+**Manifest Structure:**
+```json
+{
+  "segment_duration": 4,
+  "qualities": {
+    "360p": {
+      "bitrate": 800000,
+      "path": "segments_360p"
+    },
+    "720p": {
+      "bitrate": 2500000,
+      "path": "segments_720p"
+    }
+  },
+  "segments": [
+    "seg_000.mp4",
+    "seg_001.mp4",
+    "seg_002.mp4"
+  ]
+}
+```
+
+---
+
+### Adaptive Streaming Logic
+
+**Client Decision Making:**
+
+1. Fetch manifest
+2. Start at high quality (720p)
+3. Measure download time per segment
+4. **If segment takes too long** → downgrade to 360p
+5. **If network improves** → upgrade to 720p
+6. Repeat for each segment
+
+**Adaptation Formula:**
+```
+segment_size ≈ bitrate × duration
+download_time = segment_size / network_speed
+
+If download_time > segment_duration:
+    switch to lower bitrate
+```
+
+---
+
+### The Streaming Truth
+
+> **Streaming adapts quality, not time**
+
+**Why:**
+- **Time is sacred** - Playback timeline must be continuous
+- **Quality is negotiable** - Users accept quality changes
+- **Duration is fixed** - Set at encoding time
+- **Bitrate is flexible** - Multiple encodings available
+
+---
+
+### What You've Built
+
+**Achievements:**
+
+| Concept | Status |
+|---------|--------|
+| Segmentation | ✅ |
+| Independent playback units | ✅ |
+| Client-controlled pacing | ✅ |
+| Natural backpressure | ✅ |
+| Stateless server | ✅ |
+| Pull-based delivery | ✅ |
+
+**Still Missing:**
+
+| Concept | Status |
+|---------|--------|
+| Manifest/Playlist | ❌ |
+| Adaptive bitrate | ❌ |
+| Quality switching | ❌ |
+
+**You are one abstraction away from HLS/DASH.**
+
+---
+
+### Key Architectural Principles
+
+#### 1. **Client is the Scheduler**
+
+Industry language:
+> 🎬 **The client is the scheduler**
+
+**Server:**
+- Dumb
+- Just serves chunks
+- No state
+- No decisions
+
+**Client:**
+- Smart
+- Makes all decisions
+- Controls timing
+- Adapts to conditions
+
+This is the core of YouTube, Netflix, HLS, DASH.
+
+---
+
+#### 2. **Servers Don't Stream**
+
+> **Streaming servers do not stream. Streaming clients do.**
+
+The server is just a glorified file server. All streaming intelligence lives in the client.
+
+---
+
+#### 3. **Clients are Ephemeral, Servers are Immortal**
+
+**Design Pattern:**
+- Clients connect, request, disconnect
+- Servers run forever, serving requests
+- No session state needed
+- Easy horizontal scaling
+
+---
+
+### Running the System
+
+**Build and Run:**
+```bash
+docker compose up --build
+```
+
+**Expected Output:**
+```
+Server: 📡 Segment server listening on 9000
+Client: 🎬 Requesting segment_000.mp4
+Server: ➡️ Request from (IP): GET segment_000.mp4
+Server: ✅ Sent segment_000.mp4
+Client: 📥 Received segment_000.mp4
+Client: 🎬 Requesting segment_001.mp4
+...
+```
+
+**Copy Segments:**
+```bash
+docker cp video-transfer-client-1:/app/received_segments .
+```
+
+**Observations:**
+- Client requests segments sequentially
+- Server responds to each request
+- Client controls pacing (4-second sleep simulates playback)
+- Server stays running (doesn't exit)
+- Each segment is independently playable
+
+---
+
+### Mental Models
+
+**Segmentation:**
+> Like breaking a book into chapters—each chapter is complete and readable on its own, but together they form the whole story.
+
+**Pull-Based Delivery:**
+> Like a restaurant where you order each course when ready, rather than having all courses dumped on your table at once.
+
+**Stateless Server:**
+> Like a vending machine—it doesn't remember you, doesn't track your history, just responds to each request independently.
+
+**Client Scheduler:**
+> Like a smart thermostat—constantly measuring conditions and adjusting behavior to maintain optimal experience.
+
+---
+
+### Debugging Notes
+
+**Server Not Exiting:**
+- This is **correct behavior**
+- Server is now a long-running service
+- Must stay alive to serve multiple requests
+- Use Ctrl+C to stop manually
+
+**Connection Per Segment:**
+- Each segment gets a new TCP connection
+- Prevents buffer overflow issues
+- Enables clean transaction boundaries
+- Mirrors HTTP behavior
+
+---
+
+### The Path to Real Streaming
+
+**What We Have:**
+```
+Client → Request segment → Server → Send segment
+         ↓
+         Play segment
+         ↓
+         Request next segment
+```
+
+**What's Next (Chapter 4):**
+```
+Client → Request manifest → Server → Send manifest
+         ↓
+         Parse available qualities
+         ↓
+         Measure network speed
+         ↓
+         Request appropriate quality segment
+         ↓
+         Adapt quality based on performance
+```
+
+---
+
+### Key Lessons
+
+**1. Segmentation Enables Streaming**
+- Independent playback units
+- No dependency chains
+- Easy seeking
+- Fault tolerance
+
+**2. Pull Beats Push**
+- Client controls demand
+- Natural backpressure
+- No buffer overflow
+- Adaptive pacing
+
+**3. Stateless Scales**
+- No session tracking
+- Easy horizontal scaling
+- Simple retry logic
+- Clean failure modes
+
+**4. Client Intelligence Matters**
+- Server is dumb by design
+- Client makes all decisions
+- Adaptation happens client-side
+- Quality vs. continuity tradeoff
+
+**5. Quality is Negotiable, Time is Not**
+- Playback timeline is sacred
+- Quality can vary
+- Users tolerate quality changes
+- Users don't tolerate stalls
+
+---
+
+### Industry Connection
+
+**What You've Built is Used By:**
+- YouTube (DASH)
+- Netflix (custom ABR)
+- Twitch (HLS)
+- Apple TV (HLS)
+- Every major streaming platform
+
+**The Only Differences:**
+- They use HTTP instead of raw TCP
+- They use standardized manifest formats (m3u8, mpd)
+- They have sophisticated ABR algorithms
+- They use CDNs for distribution
+
+**But the core architecture is identical to what you just built.**
+
+---
+
+### Chapter 3 Summary
+
+**Architectural Shift:**
+- From: Monolithic file push
+- To: Segmented file pull
+
+**What Changed:**
+- Server became stateless
+- Client became scheduler
+- Segments became independent
+- Backpressure became natural
+
+**What We Proved:**
+- Segmentation works
+- Pull-based delivery works
+- Client-driven pacing works
+- Stateless servers scale
+
+**What's Missing:**
+- Dynamic segment discovery (manifest)
+- Quality adaptation (ABR)
+- Network measurement
+- Intelligent switching
+
+**Key Insight:**
+> Modern streaming is not about pushing data faster—it's about letting the client pull data smarter.
+
+---
+
+**Status:** ✅ Chapter 3 Complete
+
+*Client-driven streaming achieved. Next: Manifests and adaptive bitrate.* 🔥

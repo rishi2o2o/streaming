@@ -1,4 +1,6 @@
 FROM python:3.11-slim
 WORKDIR /app
-COPY server.py video.mp4 ./
+ENV PYTHONUNBUFFERED=1
+COPY server.py .
+COPY segments ./segments
 CMD ["python", "server.py"]
