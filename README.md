@@ -1177,3 +1177,423 @@ Client → Request manifest → Server → Send manifest
 **Status:** ✅ Chapter 3 Complete
 
 *Client-driven streaming achieved. Next: Manifests and adaptive bitrate.* 🔥
+## Chapter 4: Manifest & Adaptive Bitrate Streaming (ABR)
+
+### Overview
+
+This chapter implements the **manifest server** and **adaptive client logic**, transforming the system into a true adaptive bitrate streaming platform. The client now measures network performance and dynamically switches between quality levels based on real-time conditions.
+
+**Core Addition:**
+- 📄 Manifest endpoint (server declares available qualities and segments)
+- 🧠 Adaptive logic (client reacts to network reality)
+
+### Core Concepts Learned
+
+#### 1. The Manifest File
+
+**What is a Manifest?**
+A manifest is the **source of truth** about the stream. It tells the client:
+- What segments exist
+- What quality levels are available
+- Where to find each quality's segments
+- How long each segment is
+
+**Example manifest.json:**
+```json
+{
+  "segment_duration": 4,
+  "segments": ["seg_000.mp4", "seg_001.mp4", "seg_002.mp4"],
+  "qualities": {
+    "360p": { "path": "segments_360p", "bitrate": "800k" },
+    "720p": { "path": "segments_720p", "bitrate": "2500k" }
+  }
+}
+```
+
+**Why It Matters:**
+- Client discovers segments dynamically (no hardcoding)
+- Multiple quality levels can coexist
+- Server remains stateless—just serves files
+
+#### 2. Adaptive Bitrate Streaming (ABR)
+
+**The Core Algorithm:**
+```
+1. Fetch segment at current quality
+2. Measure download time
+3. Compare to segment duration
+4. Adapt quality for next segment
+```
+
+**Adaptation Rules:**
+- If `download_time > segment_duration`: **downgrade** (network too slow)
+- If `download_time < segment_duration / 2`: **upgrade** (network has headroom)
+- Otherwise: maintain current quality
+
+**Why This Works:**
+- Segment duration is fixed (e.g., 4 seconds of video)
+- If download takes longer than playback, buffer will drain
+- If download is much faster, we can afford higher quality
+
+#### 3. Network Measurement
+
+**What We Measure:**
+```python
+start = time.time()
+data = fetch(segment_path)
+elapsed = time.time() - start
+```
+
+**What This Tells Us:**
+- Current network throughput
+- Whether we can sustain current quality
+- Whether we have bandwidth for upgrade
+
+**Critical Insight:**
+> The client doesn't need to know the network speed in Mbps—it only needs to know if it can download faster than it plays.
+
+#### 4. Client-Driven Intelligence
+
+**The Streaming Loop:**
+```
+Client:
+  ├── GET manifest
+  ├── choose quality
+  ├── GET segment
+  ├── measure download time
+  ├── adapt quality
+  └── repeat
+```
+
+**Server Remains Dumb:**
+- Serves manifest on request
+- Serves segments on request
+- No state, no logic, no awareness
+
+**All Intelligence Lives in Client:**
+- Quality selection
+- Network measurement
+- Adaptation decisions
+- Playback pacing
+
+### Video Segmentation with FFmpeg
+
+**Creating Multi-Quality Segments:**
+
+```bash
+# Create directories
+mkdir segments_360p segments_720p
+
+# Generate 360p segments (800k bitrate)
+ffmpeg -i video.mp4 -c:v libx264 -b:v 800k -vf scale=640:360 \
+  -f segment -segment_time 4 segments_360p/seg_%03d.mp4
+
+# Generate 720p segments (2500k bitrate)
+ffmpeg -i video.mp4 -c:v libx264 -b:v 2500k -vf scale=1280:720 \
+  -f segment -segment_time 4 segments_720p/seg_%03d.mp4
+```
+
+**FFmpeg Parameters Explained:**
+- `-c:v libx264`: Use H.264 codec
+- `-b:v 800k`: Set video bitrate
+- `-vf scale=640:360`: Resize video
+- `-f segment`: Output as segments
+- `-segment_time 4`: 4 seconds per segment
+- `seg_%03d.mp4`: Naming pattern (seg_000.mp4, seg_001.mp4, etc.)
+
+### Implementation Architecture
+
+**Server Changes:**
+```python
+# New: Serve manifest
+if request == "GET /manifest":
+    with open("manifest.json", "rb") as f:
+        conn.sendall(f.read())
+
+# Existing: Serve segments (now from multiple quality folders)
+if request.startswith("GET "):
+    path = request.split(" ")[1].lstrip("/")
+    # path could be: segments_360p/seg_000.mp4 or segments_720p/seg_000.mp4
+```
+
+**Client Changes:**
+```python
+# 1. Fetch manifest
+manifest = json.loads(fetch("/manifest").decode())
+segment_duration = manifest["segment_duration"]
+qualities = manifest["qualities"]
+
+# 2. Start at high quality
+current_quality = "720p"
+
+# 3. Stream with adaptation
+for segment in segments:
+    path = f"{qualities[current_quality]['path']}/{segment}"
+    
+    start = time.time()
+    data = fetch(path)
+    elapsed = time.time() - start
+    
+    # 4. Adapt based on performance
+    if elapsed > segment_duration:
+        current_quality = "360p"  # Downgrade
+    elif elapsed < segment_duration / 2:
+        current_quality = "720p"  # Upgrade
+```
+
+### Project Structure
+
+```
+video-transfer/
+├── server/
+│   ├── server.py           # Serves manifest + segments
+│   ├── manifest.json       # Stream metadata
+│   ├── segments_360p/      # Low quality segments
+│   │   ├── seg_000.mp4
+│   │   ├── seg_001.mp4
+│   │   └── ...
+│   ├── segments_720p/      # High quality segments
+│   │   ├── seg_000.mp4
+│   │   ├── seg_001.mp4
+│   │   └── ...
+│   └── Dockerfile
+├── client/
+│   ├── client.py           # Adaptive streaming client
+│   └── Dockerfile
+└── docker-compose.yml
+```
+
+### Running the System
+
+```bash
+# 1. Build and start containers
+docker compose up --build
+
+# 2. Observe adaptive behavior in logs
+# You'll see:
+# 🎬 Fetching seg_000.mp4 at 720p
+# ⏱️ Downloaded in 1.2s
+# ⬆️ Network good — switching to 720p
+#
+# 🎬 Fetching seg_001.mp4 at 720p
+# ⏱️ Downloaded in 4.8s
+# ⬇️ Network slow — switching to 360p
+
+# 3. Extract received segments
+docker cp video-transfer-client-1:/app/received .
+```
+
+### What This Proves
+
+**You Now Have:**
+| Streaming Concept     | Status |
+| --------------------- | ------ |
+| Segmentation          | ✅      |
+| Manifest              | ✅      |
+| Client-driven fetch   | ✅      |
+| Adaptive bitrate      | ✅      |
+| Backpressure handling | ✅      |
+| Network measurement   | ✅      |
+| Quality switching     | ✅      |
+
+**This is the Core Architecture of:**
+- YouTube
+- Netflix
+- Twitch
+- Disney+
+- Every modern streaming platform
+
+### Key Architectural Principles
+
+#### 1. Servers Don't Stream—Clients Do
+
+**Server's Job:**
+- Serve manifest when asked
+- Serve segments when asked
+- That's it
+
+**Client's Job:**
+- Fetch manifest
+- Measure network
+- Choose quality
+- Request segments
+- Adapt continuously
+
+#### 2. Quality Adapts, Time Does Not
+
+**Fixed:**
+- Segment duration (4 seconds of video)
+- Playback speed (1x realtime)
+
+**Variable:**
+- Quality level (360p, 720p, 1080p, etc.)
+- Bitrate (800k, 2500k, 5000k, etc.)
+
+**The Trade-off:**
+- Slow network → lower quality, smooth playback
+- Fast network → higher quality, smooth playback
+- Playback never stutters (if adaptation works correctly)
+
+#### 3. Streaming is Control Theory, Not Networking
+
+**Not About:**
+- How fast TCP can push bytes
+- How big the network pipe is
+- How much bandwidth you have
+
+**About:**
+- Measuring reality vs expectations
+- Adjusting behavior based on feedback
+- Maintaining stability (smooth playback)
+
+**The Control Loop:**
+```
+Measure → Compare → Decide → Act → Measure → ...
+```
+
+### Mental Models
+
+**The Thermostat Analogy:**
+```
+Thermostat:
+  Measure temperature → Compare to setpoint → Adjust heating
+
+ABR Client:
+  Measure download time → Compare to segment duration → Adjust quality
+```
+
+**The Highway Analogy:**
+```
+Bad: Force all cars to drive 100mph (some crash, some idle)
+Good: Let each car choose speed based on traffic (all flow smoothly)
+
+Bad: Force all clients to download 1080p (some buffer, some waste bandwidth)
+Good: Let each client choose quality based on network (all play smoothly)
+```
+
+### The Path Forward
+
+**What You Could Add Next:**
+
+1. **Buffer-Based ABR**
+   - Track playback buffer level
+   - Adapt based on buffer health, not just download time
+   - More stable than time-based adaptation
+
+2. **Network Throttling Simulation**
+   - Use `tc` (traffic control) to simulate slow networks
+   - Watch adaptation happen in real-time
+   - Test edge cases
+
+3. **Real HLS/DASH Playlists**
+   - Implement `.m3u8` (HLS) format
+   - Use industry-standard manifest format
+   - Compatible with real players
+
+4. **Seeking**
+   - Jump to arbitrary timestamp
+   - Fetch only needed segments
+   - Discard buffered segments
+
+5. **Audio + Video Sync**
+   - Separate audio and video segments
+   - Synchronize playback
+   - Handle drift
+
+### Key Lessons
+
+**Fundamental Truths:**
+
+1. **Servers are dumb, clients are smart**
+   - Server: "Here's what I have"
+   - Client: "I'll take what I need"
+
+2. **Adaptation is continuous**
+   - Not a one-time decision
+   - Every segment is a new measurement
+   - Network conditions change constantly
+
+3. **Quality is negotiable, time is not**
+   - Can't make video play faster
+   - Can make video look worse
+   - Trade quality for smoothness
+
+4. **Measurement drives decisions**
+   - No measurement = no adaptation
+   - Bad measurement = bad adaptation
+   - Good measurement = good adaptation
+
+5. **TCP moves bytes, streaming gives them meaning**
+   - TCP: "I delivered the data"
+   - Streaming: "I delivered the right data at the right time"
+
+### Industry Connection
+
+**What Real Systems Do Differently:**
+
+1. **More Sophisticated ABR Algorithms**
+   - Buffer-based (not just time-based)
+   - Throughput prediction
+   - Machine learning models
+
+2. **More Quality Levels**
+   - 240p, 360p, 480p, 720p, 1080p, 4K, 8K
+   - Smooth transitions between levels
+
+3. **More Metadata**
+   - Codec information
+   - DRM keys
+   - Subtitle tracks
+   - Multiple audio languages
+
+4. **CDN Integration**
+   - Segments served from edge servers
+   - Geographic distribution
+   - Load balancing
+
+**But the Core Concept is Identical:**
+- Manifest declares truth
+- Client measures reality
+- Client adapts to reality
+- Playback stays smooth
+
+### Chapter 4 Summary
+
+**Architectural Addition:**
+- From: Fixed quality streaming
+- To: Adaptive quality streaming
+
+**What Changed:**
+- Server serves manifest
+- Client fetches manifest
+- Client measures download time
+- Client adapts quality dynamically
+
+**What We Proved:**
+- Manifest-based discovery works
+- Network measurement works
+- Quality adaptation works
+- ABR streaming works
+
+**What We Built:**
+- Multi-quality segment generation (FFmpeg)
+- Manifest endpoint (server)
+- Adaptive streaming logic (client)
+- Real-time quality switching
+
+**Key Insight:**
+> Adaptive bitrate streaming is not about having a fast network—it's about measuring your network and adapting to it.
+
+**The Complete Picture:**
+```
+Chapter 1: Full download (understand the problem)
+Chapter 2: Progressive download (understand TCP limits)
+Chapter 3: Segmentation (understand client-driven pull)
+Chapter 4: ABR (understand adaptive intelligence) ← YOU ARE HERE
+```
+
+---
+
+**Status:** ✅ Chapter 4 Complete
+
+*Adaptive bitrate streaming achieved. You now understand the core of modern video streaming.* 🔥

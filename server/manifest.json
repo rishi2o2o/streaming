@@ -1,0 +1,20 @@
+{
+    "segment_duration": 8,
+    "qualities": {
+      "360p": {
+        "bitrate": 800000,
+        "path": "segments_360p"
+      },
+      "720p": {
+        "bitrate": 2500000,
+        "path": "segments_720p"
+      }
+    },
+    "segments": [
+      "seg_000.mp4",
+      "seg_001.mp4",
+      "seg_002.mp4",
+      "seg_003.mp4"
+    ]
+}
+  
