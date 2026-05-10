@@ -23,4 +23,3 @@ with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server_socket:
                 conn.sendall(data)
 
         print("✅ Video fully sent. Closing connection.")
-
