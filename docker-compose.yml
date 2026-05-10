@@ -1,0 +1,17 @@
+version: "3.9"
+
+services:
+  server:
+    build: ./server
+    networks:
+      - videonet
+
+  client:
+    build: ./client
+    depends_on:
+      - server
+    networks:
+      - videonet
+
+networks:
+  videonet:
